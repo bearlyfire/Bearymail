@@ -748,9 +748,9 @@ local function ScanBagsForVirtualQueue()
     virtualMailQueue = {}
     local currentPatternChar = UnitName("player")
     
-    -- Временная таблица для распределения стаков предметов по твинкам и категориям
-    -- Структура: [ИмяТвинка] = { [Категория] = { {link, count}, {link, count} } }
+    -- Складываем все подходящие предметы в общую очередь по получателю.
     local sortedItems = {}
+    local recipientOrder = {}
     
     for bag = 0, 4 do
         local numSlots = GetContainerNumSlots(bag)
@@ -774,7 +774,7 @@ local function ScanBagsForVirtualQueue()
                         
                         if BearymailDB.exceptions[itemID] then
                             assignedChar = BearymailDB.exceptions[itemID]
-                            logCategoryName = "Исключение"
+                            logCategoryName = "Магнит"
                         elseif itemSubClass and BearymailDB.targets[itemSubClass] then
                             assignedChar = BearymailDB.targets[itemSubClass]
                             logCategoryName = itemSubClass
@@ -784,10 +784,21 @@ local function ScanBagsForVirtualQueue()
                         if assignedChar and assignedChar ~= currentPatternChar then
                             local _, itemCount, locked = GetContainerItemInfo(bag, slot)
                             if not locked and (itemCount or 0) > 0 then
-                                if not sortedItems[assignedChar] then sortedItems[assignedChar] = {} end
-                                if not sortedItems[assignedChar][logCategoryName] then sortedItems[assignedChar][logCategoryName] = {} end
-                                
-                                table.insert(sortedItems[assignedChar][logCategoryName], { link = itemLink, count = itemCount })
+                                if not sortedItems[assignedChar] then
+                                    sortedItems[assignedChar] = {
+                                        items = {},
+                                        categories = {},
+                                        categorySet = {}
+                                    }
+                                    table.insert(recipientOrder, assignedChar)
+                                end
+
+                                local recipientItems = sortedItems[assignedChar]
+                                table.insert(recipientItems.items, { link = itemLink, count = itemCount })
+                                if not recipientItems.categorySet[logCategoryName] then
+                                    recipientItems.categorySet[logCategoryName] = true
+                                    table.insert(recipientItems.categories, logCategoryName)
+                                end
                             end
                         end
                     end
@@ -796,23 +807,30 @@ local function ScanBagsForVirtualQueue()
         end
     end
     
-    -- Генерируем письма (по 12 слотов на письмо) на основе отсортированных вещей
-    for characterName, categories in pairs(sortedItems) do
-        for logCategoryName, itemsList in pairs(categories) do
-            local mailItemSlots = {}
-            for _, itemData in ipairs(itemsList) do
-                table.insert(mailItemSlots, itemData)
-                
-                -- Если накопилось 12 слотов, закрываем письмо и начинаем новое
-                if #mailItemSlots == 12 then
-                    table.insert(virtualMailQueue, { target = characterName, topic = logCategoryName, items = mailItemSlots })
-                    mailItemSlots = {}
-                end
+    -- Генерируем письма по получателям, не более 12 предметов в каждом.
+    for _, characterName in ipairs(recipientOrder) do
+        local recipientItems = sortedItems[characterName]
+        local topic = table.concat(recipientItems.categories, " + ")
+        local mailItemSlots = {}
+
+        for _, itemData in ipairs(recipientItems.items) do
+            table.insert(mailItemSlots, itemData)
+            if #mailItemSlots == 12 then
+                table.insert(virtualMailQueue, {
+                    target = characterName,
+                    topic = topic,
+                    items = mailItemSlots
+                })
+                mailItemSlots = {}
             end
-            -- Дозаписываем остатки вещей в финальное письмо для этой категории
-            if #mailItemSlots > 0 then
-                table.insert(virtualMailQueue, { target = characterName, topic = logCategoryName, items = mailItemSlots })
-            end
+        end
+
+        if #mailItemSlots > 0 then
+            table.insert(virtualMailQueue, {
+                target = characterName,
+                topic = topic,
+                items = mailItemSlots
+            })
         end
     end
 end
@@ -833,7 +851,7 @@ local function UpdateSendTab()
     
     if #virtualMailQueue == 0 then
         if BearymailScrollFrame then BearymailScrollFrame:Hide() end
-        contentText:SetText("|cff888888Почтовый конвейер пуст.\nВ сумках нет настроенных ресурсов\nдля ваших твинков.|r")
+        contentText:SetText("|cff888888Почтовый конвейер пуст.\nВ сумках нет настроенных ресурсов\nдля отправки.|r")
         contentText:Show()
         return
     end
@@ -1017,7 +1035,7 @@ local function ShowMailSessionReport()
 end
 
 -- ============================================================================
--- РОБОТ-КОНВЕЙЕР С ДИНАМИЧЕСКОЙ ТЕМОЙ ПИСЬМА (Bearymail: Имя предмета)
+-- Робот-конвейер с темами писем по категориям получателя
 -- ============================================================================
 local function ExecuteMailSendingQueue()
     if not isMailOpen then return end
@@ -1032,19 +1050,9 @@ local function ExecuteMailSendingQueue()
     
     if MailFrameTab2 then MailFrameTab2:Click() end
     
-    -- ОПРЕДЕЛЯЕМ ИМЯ ПЕРВОГО ПРЕДМЕТА ДЛЯ ТЕМЫ
-    local firstItemSubject = currentMail.topic --Fallback-вариант, если кэш игры пуст
-    if currentMail.items and currentMail.items[1] then
-        local cleanName = GetItemInfo(currentMail.items[1].link)
-        if cleanName then
-            firstItemSubject = cleanName
-        end
-    end
-    
     -- Заполняем бланк почты
     SendMailNameEditBox:SetText(currentMail.target)
-    -- ИСПРАВЛЕНО: Тема теперь формируется динамически!
-    SendMailSubjectEditBox:SetText("Bearymail: " .. firstItemSubject)
+    SendMailSubjectEditBox:SetText(currentMail.topic)
     
     local itemsInThisMail = {}
     local currentAttachmentCount = 0
@@ -1081,8 +1089,7 @@ local function ExecuteMailSendingQueue()
         end
         
         table.remove(virtualMailQueue, 1)
-        -- Отправляем письмо с нашей новой динамической темой
-        SendMail(currentMail.target, "Bearymail: " .. firstItemSubject, "")
+        SendMail(currentMail.target, currentMail.topic, "")
     else
         table.remove(virtualMailQueue, 1)
         delayTimer = 0
@@ -1167,9 +1174,11 @@ mailEventFrame:SetScript("OnEvent", function(self, event, ...)
         ShowMailSessionReport()
         
     elseif event == "MAIL_SEND_SUCCESS" then
-        isSending = true -- Поддерживаем флаг, чтобы гнать очередь дальше через OnUpdate
-        delayTimer = 0
-        delayActive = true
+        if isSending then
+            -- Продолжаем очередь только если ее запустила кнопка аддона.
+            delayTimer = 0
+            delayActive = true
+        end
         
     elseif event == "BAG_UPDATE" then
         -- Плавно обновляем список писем, если игрок перекладывает вещи при открытой почте
@@ -1347,7 +1356,7 @@ function ProcessMailQueue()
                         
                         if BearymailDB.exceptions[itemID] then
                             assignedChar = BearymailDB.exceptions[itemID]
-                            logCategoryName = "Исключение"
+                            logCategoryName = "Магнит"
                         elseif itemSubClass and BearymailDB.targets[itemSubClass] then
                             assignedChar = BearymailDB.targets[itemSubClass]
                             logCategoryName = itemSubClass
@@ -1363,7 +1372,7 @@ function ProcessMailQueue()
                                 SendMailSubjectEditBox:SetText(": " .. activeSubclass)
                             end
                             
-                            if targetCharacter == assignedChar and (logCategoryName == activeSubclass or logCategoryName == "Исключение") then
+                            if targetCharacter == assignedChar and (logCategoryName == activeSubclass or logCategoryName == "Магнит") then
                                 
                                 if IsItemBound(bag, slot, nil) then
                                     isBlacklisted = true 
