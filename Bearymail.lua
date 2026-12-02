@@ -17,9 +17,11 @@ local ITEM_CATEGORIES = {
     "Мясо",
     "Рыба",
     "Стихии",         -- Новая категория!
-    "Еда и напитки"   -- Новая категория!
+    "Еда и напитки",  -- Новая категория!
+    "BoE (неперсональные предметы)"
 }
 
+local BOE_CATEGORY = "BoE (неперсональные предметы)"
 local selectedCharacter = nil
 local activeTab = 1
 
@@ -66,7 +68,7 @@ local UpdateContentDisplay
 -- ============================================================================
 -- НАДЁЖНЫЙ СКАНЕР СУМОК ДЛЯ СИРУСА (С ПОИСКОМ ПРЕДМЕТА)
 -- ============================================================================
-local function IsItemBound(bag, slot, itemID)
+local function GetItemScanTooltip(bag, slot, itemID)
     local scanTooltip = _G["BM_ScanTooltip"] or CreateFrame("GameTooltip", "BM_ScanTooltip", nil, "GameTooltipTemplate")
     scanTooltip:SetOwner(UIParent, "ANCHOR_NONE")
     scanTooltip:ClearLines()
@@ -97,9 +99,16 @@ local function IsItemBound(bag, slot, itemID)
             scanTooltip:SetHyperlink("item:" .. itemID)
         end
     else
-        return false
+        return nil
     end
-    
+
+    return scanTooltip
+end
+
+local function IsItemBound(bag, slot, itemID)
+    local scanTooltip = GetItemScanTooltip(bag, slot, itemID)
+    if not scanTooltip then return false end
+
     -- Читаем строки
     for i = 1, 10 do
         local leftLine = _G["BM_ScanTooltipTextLeft" .. i]
@@ -111,6 +120,37 @@ local function IsItemBound(bag, slot, itemID)
         end
     end
     return false
+end
+
+local function IsItemBoE(bag, slot)
+    local scanTooltip = GetItemScanTooltip(bag, slot)
+    if not scanTooltip then return false end
+
+    for i = 1, 10 do
+        local leftLine = _G["BM_ScanTooltipTextLeft" .. i]
+        local text = leftLine and leftLine:GetText()
+        if text and (
+            string.find(text, "Становится персональным при надевании", 1, true)
+            or string.find(text, "становится персональным при надевании", 1, true)
+        ) then
+            return true
+        end
+    end
+    return false
+end
+
+local function GetAssignedRecipient(itemID, itemSubClass, bag, slot)
+    if BearymailDB.exceptions[itemID] then
+        return BearymailDB.exceptions[itemID], "Магнит"
+    end
+
+    if BearymailDB.targets[BOE_CATEGORY] and IsItemBoE(bag, slot) then
+        return BearymailDB.targets[BOE_CATEGORY], BOE_CATEGORY
+    end
+
+    if itemSubClass and BearymailDB.targets[itemSubClass] then
+        return BearymailDB.targets[itemSubClass], itemSubClass
+    end
 end
 
 
@@ -141,22 +181,23 @@ local function AddItemToExceptions(itemID)
     UpdateContentDisplay()
 end
 
-local function AddItemToBlacklist(itemID)
-    if not selectedCharacter or not itemID then return end
+local function AddItemToBlacklist(itemID, characterName)
+    characterName = characterName or selectedCharacter
+    if not characterName or not itemID then return end
     local itemName, itemLink = GetItemInfo(itemID)
     if not itemName then return end
     
     -- Инициализируем личный черный список для выбранного персонажа
-    if not BearymailDB.blacklists[selectedCharacter] then 
-        BearymailDB.blacklists[selectedCharacter] = {} 
+    if not BearymailDB.blacklists[characterName] then 
+        BearymailDB.blacklists[characterName] = {} 
     end
     
     -- Если предмет уже в личном ЧС, ничего не делаем
-    if BearymailDB.blacklists[selectedCharacter][itemID] then return end
+    if BearymailDB.blacklists[characterName][itemID] then return end
     
     -- Записываем в ЛИЧНЫЙ черный список (это личный щит твинка от отправки)
-    BearymailDB.blacklists[selectedCharacter][itemID] = true
-    ChatMsg(string.format("Предмет %s добавлен в Черный список для %s (он оставит его себе).", itemLink, selectedCharacter))
+    BearymailDB.blacklists[characterName][itemID] = true
+    ChatMsg(string.format("Предмет %s добавлен в Черный список для %s (он оставит его себе).", itemLink, characterName))
     
     -- Никаких удалений из Исключений! Списки независимы.
     UpdateContentDisplay()
@@ -336,8 +377,8 @@ end
 local function CreateCategoriesTabRows()
     for i, categoryName in ipairs(ITEM_CATEGORIES) do
         local row = CreateFrame("Frame", nil, contentFrame)
-        row:SetSize(420, 30)
-        row:SetPoint("TOPLEFT", contentFrame, "TOPLEFT", 10, -10 - ((i-1) * 32))
+        row:SetSize(420, 26)
+        row:SetPoint("TOPLEFT", contentFrame, "TOPLEFT", 10, -6 - ((i-1) * 27))
         row.categoryName = categoryName
         
         local cb = CreateFrame("CheckButton", "BM_CatCB_"..i, row, "UICheckButtonTemplate")
@@ -718,6 +759,22 @@ end
 -- БЛОК 7.2: АЛГОРИТМ ПРЕ-СКАНА СУМОК И ОТРИСОВКА ВИРТУАЛЬНЫХ ПИСЕМ
 -- ============================================================================
 local virtualMailQueue = {} -- Виртуальный список писем: { { target = "Ник", topic = "Тема", items = { { link, count } } } }
+local currentMailExclusions = {}
+local itemContextMenu = CreateFrame("Frame", "BM_ItemContextMenu", UIParent, "UIDropDownMenuTemplate")
+
+local function ShowItemContextMenu(itemID)
+    itemContextMenu.itemID = itemID
+    UIDropDownMenu_Initialize(itemContextMenu, function(self, level)
+        local info = UIDropDownMenu_CreateInfo()
+        info.text = string.format("Никогда не отправлять для %s", UnitName("player"))
+        info.notCheckable = true
+        info.func = function()
+            AddItemToBlacklist(itemContextMenu.itemID, UnitName("player"))
+        end
+        UIDropDownMenu_AddButton(info, level)
+    end, "MENU")
+    ToggleDropDownMenu(1, nil, itemContextMenu, "cursor", 0, 0)
+end
 
 -- ============================================================================
 -- СТРОКИ ОТЧЕТА С ПОДДЕРЖКОЙ ГРАФИЧЕСКИХ ИКОНОК ПРЕДМЕТОВ
@@ -726,6 +783,12 @@ local function CreateSendReportRow(index)
     local row = CreateFrame("Frame", nil, contentFrame)
     row:SetSize(395, 20) -- Удобная компактная высота под иконку
     row:SetPoint("TOPLEFT", contentFrame, "TOPLEFT", 10, -10 - ((index - 1) * 22))
+    row:EnableMouse(true)
+    row:SetScript("OnMouseUp", function(self, button)
+        if button == "RightButton" and self.itemID then
+            ShowItemContextMenu(self.itemID)
+        end
+    end)
     
     -- Текстура иконки предмета (будет показываться только для строк с вещами)
     local icon = row:CreateTexture(nil, "ARTWORK")
@@ -737,6 +800,31 @@ local function CreateSendReportRow(index)
     local text = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     text:SetPoint("LEFT", icon, "RIGHT", 5, 0)
     row.text = text
+
+    local excludeButton = CreateFrame("Button", nil, row)
+    excludeButton:SetSize(16, 16)
+    local excludeLabel = excludeButton:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    excludeLabel:SetPoint("CENTER", excludeButton, "CENTER", 0, 0)
+    excludeLabel:SetText("x")
+    excludeLabel:SetTextColor(1, 0.25, 0.25)
+    excludeButton.label = excludeLabel
+    excludeButton:SetScript("OnClick", function(self)
+        if currentMailExclusions[self.itemID] then
+            currentMailExclusions[self.itemID] = nil
+        else
+            currentMailExclusions[self.itemID] = true
+        end
+        UpdateContentDisplay()
+    end)
+    excludeButton:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(self.tooltipText)
+        GameTooltip:Show()
+    end)
+    excludeButton:SetScript("OnLeave", function()
+        GameTooltip:Hide()
+    end)
+    row.excludeButton = excludeButton
     
     row:Hide()
     table.insert(sendFramesPool, row)
@@ -769,16 +857,8 @@ local function ScanBagsForVirtualQueue()
                     end
                     
                     if not isBlacklisted then
-                        local assignedChar = nil
-                        local logCategoryName = "Ресурсы"
-                        
-                        if BearymailDB.exceptions[itemID] then
-                            assignedChar = BearymailDB.exceptions[itemID]
-                            logCategoryName = "Магнит"
-                        elseif itemSubClass and BearymailDB.targets[itemSubClass] then
-                            assignedChar = BearymailDB.targets[itemSubClass]
-                            logCategoryName = itemSubClass
-                        end
+                        local assignedChar, logCategoryName = GetAssignedRecipient(itemID, itemSubClass, bag, slot)
+                        logCategoryName = logCategoryName or "Ресурсы"
                         
                         -- Защита от самоотправки
                         if assignedChar and assignedChar ~= currentPatternChar then
@@ -794,7 +874,12 @@ local function ScanBagsForVirtualQueue()
                                 end
 
                                 local recipientItems = sortedItems[assignedChar]
-                                table.insert(recipientItems.items, { link = itemLink, count = itemCount })
+                                table.insert(recipientItems.items, {
+                                    link = itemLink,
+                                    count = itemCount,
+                                    itemID = itemID,
+                                    excluded = currentMailExclusions[itemID]
+                                })
                                 if not recipientItems.categorySet[logCategoryName] then
                                     recipientItems.categorySet[logCategoryName] = true
                                     table.insert(recipientItems.categories, logCategoryName)
@@ -843,6 +928,7 @@ local function UpdateSendTab()
     for _, row in ipairs(sendFramesPool) do 
         row:Hide() 
         if row.icon then row.icon:Hide() end
+        if row.excludeButton then row.excludeButton:Hide() end
     end
     
     -- Структурированный массив данных для экрана
@@ -866,10 +952,18 @@ local function UpdateSendTab()
         
         for _, item in ipairs(mailData.items) do
             local itemID = tonumber(string.match(item.link, "item:(%d+)"))
+            local itemText
+            if item.excluded then
+                local grayLink = string.gsub(item.link, "|c%x%x%x%x%x%x%x%x", "|cff888888", 1)
+                itemText = string.format("|cff888888• %d шт. %s|r", item.count, grayLink)
+            else
+                itemText = string.format("• |cffffffff%d|r шт. %s", item.count, item.link)
+            end
             table.insert(displayData, { 
                 type = "item", 
-                text = string.format("• |cffffffff%d|r шт. %s", item.count, item.link), 
-                id = itemID 
+                text = itemText, 
+                id = item.itemID or itemID,
+                excluded = item.excluded
             })
         end
         table.insert(displayData, { type = "line", text = "|cff444444_______________________________________________________|r" })
@@ -887,10 +981,26 @@ local function UpdateSendTab()
         
         if node then
             if node.type == "item" and node.id then
+                row.itemID = node.id
+                row.excludeButton.itemID = node.id
+                row.excludeButton.label:SetText(node.excluded and "+" or "x")
+                if node.excluded then
+                    row.excludeButton.label:SetTextColor(0.3, 1, 0.3)
+                    row.excludeButton.tooltipText = "Вернуть предмет в эту рассылку"
+                else
+                    row.excludeButton.label:SetTextColor(1, 0.25, 0.25)
+                    row.excludeButton.tooltipText = "Не отправлять предмет в этой рассылке"
+                end
+                row.excludeButton:Show()
                 -- СТРОКА С ПРЕДМЕТОМ: Достаем иконку из кэша игры
                 local _, _, _, _, _, _, _, _, _, itemTexture = GetItemInfo(node.id)
                 if itemTexture then
                     row.icon:SetTexture(itemTexture)
+                    if node.excluded then
+                        row.icon:SetVertexColor(0.65, 0.65, 0.65)
+                    else
+                        row.icon:SetVertexColor(1, 1, 1)
+                    end
                     row.icon:Show()
                     -- Подвигаем текст ровно к иконке
                     row.text:SetPoint("LEFT", row.icon, "RIGHT", 5, 0)
@@ -899,9 +1009,14 @@ local function UpdateSendTab()
                     row.text:SetPoint("LEFT", row, "LEFT", 25, 0)
                 end
                 row.text:SetText(node.text)
+                row.excludeButton:ClearAllPoints()
+                row.excludeButton:SetPoint("LEFT", row.text, "LEFT", row.text:GetStringWidth() + 4, 0)
             else
+                row.itemID = nil
                 -- ЗАГОЛОВОК ИЛИ ЛИНИЯ: Прячем иконку, сдвигаем текст влево
                 row.icon:Hide()
+                row.excludeButton:Hide()
+                row.text:SetTextColor(1, 1, 1)
                 row.text:SetPoint("LEFT", row, "LEFT", 10, 0)
                 row.text:SetText(node.text)
             end
@@ -1060,23 +1175,25 @@ local function ExecuteMailSendingQueue()
     for _, itemData in ipairs(currentMail.items) do
         if currentAttachmentCount >= 12 then break end
         
-        local slotFound = false
-        for bag = 0, 4 do
-            local numSlots = GetContainerNumSlots(bag)
-            for slot = 1, numSlots do
-                local itemLink = GetContainerItemLink(bag, slot)
-                if itemLink and itemLink == itemData.link then
-                    local _, itemCount, locked = GetContainerItemInfo(bag, slot)
-                    if not locked and itemCount == itemData.count then
-                        UseContainerItem(bag, slot)
-                        currentAttachmentCount = currentAttachmentCount + 1
-                        itemsInThisMail[itemLink] = (itemsInThisMail[itemLink] or 0) + itemCount
-                        slotFound = true
-                        break
+        if not itemData.excluded then
+            local slotFound = false
+            for bag = 0, 4 do
+                local numSlots = GetContainerNumSlots(bag)
+                for slot = 1, numSlots do
+                    local itemLink = GetContainerItemLink(bag, slot)
+                    if itemLink and itemLink == itemData.link then
+                        local _, itemCount, locked = GetContainerItemInfo(bag, slot)
+                        if not locked and itemCount == itemData.count then
+                            UseContainerItem(bag, slot)
+                            currentAttachmentCount = currentAttachmentCount + 1
+                            itemsInThisMail[itemLink] = (itemsInThisMail[itemLink] or 0) + itemCount
+                            slotFound = true
+                            break
+                        end
                     end
                 end
+                if slotFound then break end
             end
-            if slotFound then break end
         end
     end
     
@@ -1133,6 +1250,7 @@ mailEventFrame:SetScript("OnEvent", function(self, event, ...)
         isMailOpen = true
         isSending = false
         sessionLog = {}
+        currentMailExclusions = {}
         
         -- Делаем тихий пре-скан сумок
         ScanBagsForVirtualQueue()
@@ -1170,6 +1288,7 @@ mailEventFrame:SetScript("OnEvent", function(self, event, ...)
         isMailOpen = false
         delayActive = false
         isSending = false
+        currentMailExclusions = {}
         mainFrame:Hide()
         ShowMailSessionReport()
         
@@ -1201,6 +1320,12 @@ eventFrame:SetScript("OnEvent", function(self, event, ...)
         if not BearymailDB.blacklists then BearymailDB.blacklists = {} end
         if not BearymailDB.exceptions then BearymailDB.exceptions = {} end
         if not BearymailDB.targets then BearymailDB.targets = {} end
+        if BearymailDB.targets["БОЕ"] then
+            if not BearymailDB.targets[BOE_CATEGORY] then
+                BearymailDB.targets[BOE_CATEGORY] = BearymailDB.targets["БОЕ"]
+            end
+            BearymailDB.targets["БОЕ"] = nil
+        end
         
         local myName = UnitName("player")
         local found = false
@@ -1351,16 +1476,8 @@ function ProcessMailQueue()
                     end
                     
                     if not isBlacklisted then
-                        local assignedChar = nil
-                        local logCategoryName = "Ресурсы"
-                        
-                        if BearymailDB.exceptions[itemID] then
-                            assignedChar = BearymailDB.exceptions[itemID]
-                            logCategoryName = "Магнит"
-                        elseif itemSubClass and BearymailDB.targets[itemSubClass] then
-                            assignedChar = BearymailDB.targets[itemSubClass]
-                            logCategoryName = itemSubClass
-                        end
+                        local assignedChar, logCategoryName = GetAssignedRecipient(itemID, itemSubClass, bag, slot)
+                        logCategoryName = logCategoryName or "Ресурсы"
                         
                         if assignedChar and assignedChar ~= currentPatternChar then
                             
